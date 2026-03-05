@@ -35,3 +35,40 @@
 * 高效能管理：實作 IDisposable 介面並嚴謹使用 using 語法，確保 5K 大圖在處理完後立即從記憶體釋放，防止工業電腦崩潰。
 
 <img width="2990" height="2584" alt="D5K2_1_mark (1)" src="https://github.com/user-attachments/assets/49714aae-9ad7-4d7b-8d93-3eacd919e93f" />
+
+---
+
+簡單來說，我的專案內含三個核心模組，每個模組各自負責影像處理生命週期的不同階段：
+1. 影像預處理與校正模組 (ImageProcessor)
+這個模組是專案的「眼睛與量尺」，負責將原始 5K 影像標準化。
+
+* 職責：利用 Otsu 二值化 與 FindContours 識別出平板外殼，並透過 MinAreaRect 計算角度。
+* 核心功能：執行 Affine Transformation（仿射變換） 將機殼旋轉扶正並平移至畫面正中心，同時利用 Masking（遮罩） 技術將機殼外緣及內部空心區域全部塗黑，僅保留「貼膠區」的純淨影像。
+
+2. 點膠缺陷偵測模組 (GlueInspector)
+這個模組是專案的「大腦」，負責分析貼膠的品質。
+
+* 職責：對校正後的影像進行 Canny 邊緣偵測 與 形態學閉合運算 (Closing)，將細小雜訊黏合。
+* 核心功能：透過 Connected Components（連通域分析） 或 HoughLinesP 偵測線段間距。若線段間的 Gap 超過預設閾值，則判定為「斷點」；若局部區域的像素寬度異常增加，則判定為「溢膠」。
+
+3. 結果輸出與資源管理模組 (ResultProvider)
+這個模組是專案的「手與管家」，負責輸出視覺化結果並維護系統穩定。
+
+* 職責：將偵測到的缺陷點位座標存入 InspectionResult 資料結構，並在原圖上繪製紅色矩形框標記瑕疵。
+* 核心功能：負責將 5K 大圖 Resize（縮放） 至適當比例後透過 ImShow 跳出視窗展示，並嚴格執行 IDisposable 資源釋放，確保高解析度圖檔不會撐爆系統記憶體。
+
+```
+
+D:.
+│  D5K2_1_NG.png
+│  D5K2_2_PASS.png
+│  D5K2_3_NG.png
+│  D5K2_4_NG.png
+│  D5K2_5_NG.png
+│  GlueInspection.Core.csproj
+│  GlueInspector.cs
+│  ImageProcessor.cs
+│  Models.cs
+│  Program.cs
+│
+```
