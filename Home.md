@@ -75,75 +75,32 @@ D:.
 
 ---
 
-你的程式碼已經非常接近目標了，從你提供的最新圖片（藍色區域正是我們想要保留的「機殼內緣環形帶」，也就是點膠軌跡最可能出現的位置）來看，問題的核心在於：
+你的兩個問題都很明確：
 
-- 你目前只畫了**最外層輪廓**（largestContour）作為 shellMask，沒有把內部的孔洞（方形/矩形空洞、螺絲孔等）填黑。
-- 因此當你做 `Cv2.Erode(shellMask, innerMask, erodeKernel)` 時，侵蝕的是「有洞的實心區域」，導致 Subtract 後的 edgeBand 會包含很多內部孔洞周圍的邊緣，而不是只剩下外框內側的窄環。
-- 這就是為什麼 Step 6~8 的結果仍有大量內部雜訊（而不是乾淨的藍色環）。
+1. **Step 5.5 的 shellMask 外框外仍有雜訊**（藍色區域外沒完全黑掉），導致內緣帶（紅色）混雜。
+2. **執行時間極長（355 秒）** + 返回時拋出 `size() == mask.size()` 的 OpenCVException。
 
-### 正確的做法：填黑所有內部孔洞（使用 hierarchy 遞迴處理）
+我一步一步解釋原因並給出修正方案。
 
-因為你用了 `RetrievalModes.Tree`，所以 `hierarchy` 陣列記錄了輪廓的父子關係：
-- 外層輪廓（largestIdx）的 Child 指向第一個內部孔洞
-- 每個孔洞的 Next 指向下一個同層孔洞
-- 有些孔洞內可能還有子輪廓（例如島狀物），需要遞迴處理
+### 問題 1：外框外仍有雜訊（藍色區域外沒黑掉）
+從你描述的 Step 5.5 圖來看：
 
-以下是**填黑內孔**的標準實作方式，直接插入你的程式碼中：
+- 你只畫了 `largestContour`（外框），並填黑內部孔洞，這讓機殼內部變黑（很好）。
+- **但是外框外的背景區域仍然是白色**（因為 mask 初始是全黑，畫輪廓時只填了機殼內部，沒把外部背景明確設黑）。
+- 當你做 `Cv2.Erode(shellMask, innerMask)` 時，因為外部是白，侵蝕後外部邊緣也會產生殘留白邊，Subtract 時就會混進去。
 
-```csharp
-// 在找到 largestIdx 之後，畫外輪廓 + 填黑所有內部孔洞
+**正確做法**：在建立 shellMask 時，必須**只保留機殼實體區域**（外白、內黑、外背景黑）。
 
-Mat shellMask = Mat.Zeros(resized.Size(), MatType.CV_8U);  // 注意：用 resized.Size()，因為後面都在小圖上操作
-
-// 先畫最外層輪廓（白色填充）
-Cv2.DrawContours(shellMask, contours, largestIdx, Scalar.White, -1);
-
-// 遞迴填黑所有內部孔洞（從最外層開始往下找所有子輪廓）
-void FillHoles(int parentIdx)
-{
-    int child = hierarchy[parentIdx].Child;
-    while (child != -1)
-    {
-        // 填黑這個子輪廓（孔洞）
-        Cv2.DrawContours(shellMask, contours, child, Scalar.Black, -1);
-
-        // 如果這個孔洞裡還有子輪廓（島），繼續遞迴
-        FillHoles(child);
-
-        // 移到下一個同層孔洞
-        child = hierarchy[child].Next;
-    }
-}
-
-// 從最外層開始填孔
-FillHoles(largestIdx);
-
-Visualizer.Show(shellMask, "Step 5.5: 機殼 mask（已填黑所有內孔）");
-```
-
-把這段插入你原本的 Step 5 之後、Step 6 之前。
-
-### 修正後的完整流程建議（重點修改部分）
+修正方式（替換你原本的 shellMask 建立部分）：
 
 ```csharp
-// ... 前面的 blurred, binary, cleanBinary, FindContours 都維持原樣 ...
-
-// 找最大輪廓（外殼）
-var largestIdx = 0;
-double maxArea = 0;
-for (int i = 0; i < contours.Length; i++)
-{
-    double area = Cv2.ContourArea(contours[i]);
-    if (area > maxArea) { maxArea = area; largestIdx = i; }
-}
-
-// 建立 shellMask，並填黑所有內孔
+// 建立 shellMask：只保留機殼實體區域（外白、內黑、外部全黑）
 using Mat shellMask = Mat.Zeros(resized.Size(), MatType.CV_8U);
 
-// 畫外輪廓（填充白）
+// 先畫最外層輪廓（填充白色）
 Cv2.DrawContours(shellMask, contours, largestIdx, Scalar.White, -1);
 
-// 遞迴填黑內部孔洞
+// 遞迴填黑所有內部孔洞
 void FillHoles(int parentIdx)
 {
     int child = hierarchy[parentIdx].Child;
@@ -156,65 +113,131 @@ void FillHoles(int parentIdx)
 }
 FillHoles(largestIdx);
 
-Visualizer.Show(shellMask, "Step 5.5: 機殼 mask（外白內黑，已填孔）");
-
-// 現在再做侵蝕，得到內部實心區域
-using var erodeKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(15, 15));  // 建議加大一點，讓內緣帶更窄
-using Mat innerSolid = new Mat();
-Cv2.Erode(shellMask, innerSolid, erodeKernel);
-
-// 內緣帶 = 外殼 - 內部實心 = 窄環
-using Mat edgeBand = new Mat();
-Cv2.Subtract(shellMask, innerSolid, edgeBand);
-
-Visualizer.Show(edgeBand, "Step 8: 理想的內緣環帶（應該接近你標的藍色區域）");
-
-// 應用到原始灰階圖，只保留內緣帶區域
-using Mat edgeRegion = new Mat();
-resized.CopyTo(edgeRegion, edgeBand);  // 注意這裡用 resized 而非 src
-
-Visualizer.Show(edgeRegion, "Step 8.5: 只保留內緣帶的灰階圖");
-
-// 接下來做 Canny、Close、找 glueContours 等
-Mat edges = new Mat();
-Cv2.Canny(edgeRegion, edges, 30, 100);  // 調整閾值看效果
-
-using var closeKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(3, 3));  // 可改回小一點
-Cv2.MorphologyEx(edges, edges, MorphTypes.Close, closeKernel);
-
-Cv2.FindContours(edges, out Point[][] glueContours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
-
-// 篩選 + 畫最終 glueMask
-using Mat glueMask = Mat.Zeros(resized.Size(), MatType.CV_8U);
-foreach (var cnt in glueContours)
-{
-    double length = Cv2.ArcLength(cnt, true);
-    double area = Cv2.ContourArea(cnt);
-    if (length > 800 && area / length < 8)  // 篩細長環狀
-    {
-        Cv2.DrawContours(glueMask, new[] { cnt }, -1, Scalar.White, -1);
-    }
-}
-
-Visualizer.Show(glueMask, "Step 9: 篩選後的膠軌跡 mask");
-Cv2.ImWrite("debug_glue_track_final.png", glueMask);
-
-// 如果你要回傳給後續缺陷偵測，建議回傳 edgeRegion 或 glueMask
-return edgeRegion.Clone();  // 或 glueMask.Clone()，看你後續要怎麼用
+// 關鍵：外部背景已黑（因為 Mat.Zeros），內部孔已黑，外框已白 → 這就是我們要的
+Visualizer.Show(shellMask, "Step 5.5: 機殼 mask（外白內黑，外部黑）");
 ```
 
-### 幾個常見調整提示
-- **erodeKernel 大小**：10×10 可能太小，導致內緣帶太寬（包含內部雜訊）。建議從 15×15 開始調，越大藍色環越窄。
-- **如果藍色環還是太寬或有斷裂**：可以在 Subtract 前對 innerSolid 做一點膨脹（Dilate），讓邊界更精準。
-- **如果內部仍有小島沒填黑**：檢查 hierarchy 是否正確（可以用 `Visualizer.Show` 單獨畫 hierarchy[ largestIdx ].Child 的輪廓來 debug）。
-- **resize 比例**：你寫 `Cv2.Resize(src, resized, new Size(src.Width * scale, src.Height * scale))`，但 scale < 1，應該是 `(int)(src.Width * scale)`，不然會出錯或變奇怪。
+這一步已經足夠，**不需要額外 Subtract 外部**，因為 Mat.Zeros 保證外部是黑的。
 
-把「填黑內孔」的遞迴函式加進去後，Step 5.5 的 shellMask 應該會變成「外框白、內部全部黑」的乾淨機殼 mask，後續 Subtract 才會得到你想要的藍色窄環。
+### 問題 2：執行時間 355 秒 + OpenCVException: size() == mask.size()
+這兩個問題的根源幾乎一樣：
 
-執行後 debug 圖還是怪怪的，以下是 Step 5.5 的 shellMask 的圖:
+- **時間極長**：你的程式碼在 `Cv2.FindContours` 後，迴圈計算 `Cv2.ContourArea(contours[i])` 時，如果 contours 數量非常多（例如數萬個小雜訊輪廓），每個 `ContourArea` 都要遍歷點陣列，5K 級別圖像會極慢。
+- **例外原因**：`src.CopyTo(edgeRegion, edgeBand)` 這行報 `size() == mask.size()`，代表 `edgeBand` 的尺寸跟 `src` 不一樣。
+  - 因為你 resize 了圖像，但 shellMask / innerMask / edgeBand 都用 `resized.Size()` 建立，卻在 CopyTo 時用了 `src`（原始 5K 大小）。
+  - 這是致命錯誤：src 是原始大小，edgeBand 是縮放後大小，尺寸不符 → OpenCV 直接拋例外。
 
-<img width="1538" height="1149" alt="image" src="https://github.com/user-attachments/assets/449d1577-362b-4116-a476-668c50c2eafe" />
+**修正重點**：
+- 全部處理都在 `resized` 上進行（小圖），最後如果要回傳原始尺寸，再 resize 回來。
+- 嚴格統一所有 Mat 的尺寸為 `resized.Size()`。
+- 加速：先形態學開運算濾雜訊，大幅減少 contours 數量。
 
-雖然內部全部黑了，但是外框外的部分沒有完全去除。我們要的是圖中藍色的部分，其中點膠的長條內緣帶以紅色表示。就是這兩個部分所在的連通體區塊要保留而已，其餘部分都要塗嘿。而且Step 5.5的執行時間太久了(經過了355.5329927秒 )。
+### 修正後的完整 ImageProcessor.cs（重點段落）
 
-然後程式在跳出ImageProcessor後，返回Program.cs執行`using var rawImg = processor.AlignImage(path);`時，會出現未處裡的例外狀況「OpenCvSharp.OpenCVException: 'size() == mask.size()'」。
+```csharp
+public Mat AlignImage(string filePath)
+{
+    using Mat srcFull = Cv2.ImRead(filePath, ImreadModes.Grayscale);
+    if (srcFull.Empty()) return new Mat();
+
+    // ── 縮放到合理大小（加速 + 減少輪廓數） ──
+    double maxSide = 2000.0;
+    double scale = maxSide / Math.Max(srcFull.Width, srcFull.Height);
+    using Mat resized = new Mat();
+    Cv2.Resize(srcFull, resized, new Size((int)(srcFull.Width * scale), (int)(srcFull.Height * scale)));
+
+    Console.WriteLine($"縮放至 {resized.Width} x {resized.Height} (scale={scale:F3})");
+
+    using var blurred = new Mat();
+    Cv2.GaussianBlur(resized, blurred, new Size(5, 5), 0);
+
+    using var binary = new Mat();
+    Cv2.AdaptiveThreshold(blurred, binary, 255, AdaptiveThresholdTypes.GaussianC, ThresholdTypes.Binary, 15, 3);
+
+    // 關鍵：先強力開運算濾除極小雜訊，減少 contours 數量
+    using var openKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(5, 5));  // 加大到 5x5
+    using var cleanBinary = new Mat();
+    Cv2.MorphologyEx(binary, cleanBinary, MorphTypes.Open, openKernel, iterations: 2);
+
+    // FindContours 用 cleanBinary（雜訊少很多）
+    Point[][] contours;
+    HierarchyIndex[] hierarchy;
+    Cv2.FindContours(cleanBinary, out contours, out hierarchy, RetrievalModes.Tree, ContourApproximationModes.ApproxSimple);
+
+    if (contours.Length == 0) return resized.Clone();
+
+    // 找最大輪廓（應該很快）
+    int largestIdx = 0;
+    double maxArea = 0;
+    for (int i = 0; i < contours.Length; i++)
+    {
+        double area = Cv2.ContourArea(contours[i]);
+        if (area > maxArea)
+        {
+            maxArea = area;
+            largestIdx = i;
+        }
+    }
+
+    // 建立 shellMask：只保留機殼實體
+    using Mat shellMask = Mat.Zeros(resized.Size(), MatType.CV_8U);
+
+    // 畫外輪廓（白）
+    Cv2.DrawContours(shellMask, contours, largestIdx, Scalar.White, -1);
+
+    // 遞迴填黑內部所有孔洞
+    void FillHoles(int parentIdx)
+    {
+        int child = hierarchy[parentIdx].Child;
+        while (child != -1)
+        {
+            Cv2.DrawContours(shellMask, contours, child, Scalar.Black, -1);
+            FillHoles(child);
+            child = hierarchy[child].Next;
+        }
+    }
+    FillHoles(largestIdx);
+
+    Visualizer.Show(shellMask, "Step 5.5: 機殼 mask（外白內黑，外部黑）");
+
+    // 現在做侵蝕，得到內部實心區域
+    using var erodeKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(20, 20));  // 加大到 20x20，讓內緣帶更窄
+    using Mat innerSolid = new Mat();
+    Cv2.Erode(shellMask, innerSolid, erodeKernel);
+
+    // 內緣帶 = 外殼 - 內部實心
+    using Mat edgeBand = new Mat();
+    Cv2.Subtract(shellMask, innerSolid, edgeBand);
+
+    Visualizer.Show(edgeBand, "Step 8: 內緣環帶（藍色區域）");
+
+    // 只保留內緣帶的灰階圖
+    using Mat edgeRegion = new Mat();
+    resized.CopyTo(edgeRegion, edgeBand);  // 尺寸一致，不會報錯
+
+    Visualizer.Show(edgeRegion, "Step 8.5: 只保留內緣帶的灰階圖");
+
+    // 後續 Canny / Close / 找膠軌跡...
+    // （可繼續你的原邏輯，但記得用 edgeRegion 當輸入）
+
+    // 回傳（建議回傳 edgeRegion 或 edgeBand，看你後續要偵測什麼）
+    return edgeRegion.Clone();
+}
+```
+
+### 額外加速與穩定建議
+- **Contours 數量仍多**：在找 largestIdx 前加濾波：
+  ```csharp
+  var filteredContours = contours.Where(c => Cv2.ContourArea(c) > 1000).ToArray();  // 濾掉小雜訊
+  // 然後用 filteredContours 找 largest
+  ```
+- **erodeKernel 大小**：從 15~30 調，越大藍色環越窄，但別太大導致斷開。
+- **如果 Step 5.5 還是慢**：把 `ContourArea` 計算移到 FindContours 後的第一次迴圈就記錄面積，之後直接用。
+
+### 預期結果
+- Step 5.5：機殼外框白、內部全黑、外部全黑（乾淨）。
+- Step 8：藍色窄環（內緣帶），紅色點膠位置應落在環內。
+- 例外消失：因為所有 Mat 尺寸統一為 resized。
+- 時間大幅縮短：開運算 + 濾小輪廓後，contours 應從數萬降到數十。
+
+執行後如果 Step 8 的環帶還是太寬/有雜訊，或時間仍長，告訴我新的 debug 圖樣子或 contours.Length 數量，我再幫你微調 kernel 大小或加額外濾波。
