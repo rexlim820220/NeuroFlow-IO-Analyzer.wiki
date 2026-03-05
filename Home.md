@@ -72,3 +72,186 @@ D:.
 │  Program.cs
 │
 ```
+
+ImageProcessor.cs的內容是這樣的:
+```
+using System;
+using OpenCvSharp;
+using Point = OpenCvSharp.Point;
+
+namespace GlueInspection.Core
+{
+    public class ImageProcessor
+    {
+        public Mat AlignImage(string filePath)
+        {
+            Mat src = Cv2.ImRead(filePath, ImreadModes.Grayscale);
+            if (src.Empty()) return new Mat();
+
+            using var binary = new Mat();
+            Cv2.Threshold(src, binary, 0, 255, ThresholdTypes.Binary | ThresholdTypes.Otsu);
+
+            Cv2.FindContours(
+                binary,
+                out Point[][] contours,
+                out HierarchyIndex[] hierarchy,
+                RetrievalModes.Tree,
+                ContourApproximationModes.ApproxSimple
+            );
+            if (contours.Length == 0) return src;
+
+            var largestIdx = 0;
+            double maxArea = 0;
+            for (int i = 0; i < contours.Length; i++)
+            {
+                double area = Cv2.ContourArea(contours[i]);
+                if (area > maxArea) { maxArea = area; largestIdx = i; }
+            }
+            var largestContour = contours[largestIdx];
+
+            RotatedRect minRect = Cv2.MinAreaRect(largestContour);
+            float angle = minRect.Angle;
+            Console.WriteLine($"偵測到的角度: {minRect.Angle}, 尺寸: {minRect.Size.Width}x{minRect.Size.Height}");
+
+            if (minRect.Size.Width < minRect.Size.Height) angle += 90;
+            if (angle > 45) angle -= 90;
+            if (angle < -45) angle += 90;
+
+            Mat rotated = new Mat();
+            var M = Cv2.GetRotationMatrix2D(minRect.Center, angle, 1.0);
+
+            M.Set(0, 2, M.At<double>(0, 2) + (src.Width / 2.0 - minRect.Center.X));
+            M.Set(1, 2, M.At<double>(1, 2) + (src.Height / 2.0 - minRect.Center.Y));
+            Cv2.WarpAffine(src, rotated, M, src.Size());
+
+            using var rotatedBinary = new Mat();
+            Cv2.Threshold(rotated, rotatedBinary, 0, 255, ThresholdTypes.Binary | ThresholdTypes.Otsu);
+            Cv2.FindContours(
+                rotatedBinary,
+                out Point[][] finalContours,
+                out HierarchyIndex[] finalHierarchy,
+                RetrievalModes.External,
+                ContourApproximationModes.ApproxSimple
+            );
+
+            Mat mask = new Mat(src.Size(), MatType.CV_8UC1, Scalar.All(0));
+            int finalLargestIdx = -1;
+            double finalMaxArea = 0;
+            for (int i = 0; i < finalContours.Length; i++)
+            {
+                double area = Cv2.ContourArea(finalContours[i]);
+                if (area > finalMaxArea) { finalMaxArea = area; finalLargestIdx = i; }
+            }
+
+            if (finalLargestIdx != -1)
+            {
+                Cv2.DrawContours(mask, finalContours, finalLargestIdx, Scalar.All(255), thickness: -1);
+
+                for (int i = 0; i < finalContours.Length; i++)
+                {
+                    if (finalHierarchy[i].Parent == finalLargestIdx)
+                    {
+                        Cv2.DrawContours(mask, finalContours, i, Scalar.All(0), thickness: -1);
+                    }
+                }
+            }
+
+            Mat result = new Mat(src.Size(), MatType.CV_8UC1, Scalar.All(0));
+            rotated.CopyTo(result, mask);
+
+            M.Dispose();
+            mask.Dispose();
+            rotated.Dispose();
+
+            return result;
+        }
+    }
+}
+
+```
+
+該代碼仍無法處裡我的需求，它原本偏正，但是「扶正」行為卻把它給調歪了。
+
+接下來是GlueInspector.cs的內容:
+
+```
+using System;
+using OpenCvSharp;
+
+namespace GlueInspection.Core
+{
+    public class GlueInspector
+    {
+        private Point[][] contours;
+        private HierarchyIndex[] hierarchy;
+        public InspectionResult DetectGaps(Mat alignedImg)
+        {
+            var result = new InspectionResult();
+            using (Mat edges = GetEdgeImage(alignedImg))
+            {
+                using (Mat resultVisual = DrawDetectedLines(edges, alignedImg))
+                {
+                    result.ResultImage = new Mat();
+                    Cv2.CvtColor(alignedImg, result.ResultImage, ColorConversionCodes.GRAY2BGR);
+                    if (contours.Length > 1)
+                    {
+                        result.IsSuccess = false;
+                        foreach (var contour in contours)
+                        {
+                            var rect = Cv2.BoundingRect(contour);
+                            Cv2.Rectangle(result.ResultImage, rect, new Scalar(0, 0, 255), 5);
+                            result.DefectPoints.Add(new Point(rect.X, rect.Y));
+                        }
+                    }
+                }
+            }
+            return result;
+        }
+
+        private Mat GetEdgeImage(Mat mInput)
+        {
+            Mat blurred = new Mat();
+            Mat binary = new Mat();
+            Mat edges = new Mat();
+
+            Cv2.Threshold(mInput, binary, 100, 255, ThresholdTypes.Binary);
+
+            using var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(15, 15));
+            Cv2.MorphologyEx(binary, binary, MorphTypes.Close, kernel);
+            
+            Cv2.FindContours(binary, out contours, out hierarchy, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+
+            Cv2.Canny(binary, edges, 50, 150);
+
+            blurred.Dispose();
+            binary.Dispose();
+
+            return edges;
+        }
+
+        private Mat DrawDetectedLines(Mat edges, Mat baseImg)
+        {
+            Mat resultMat = new Mat();
+            Cv2.CvtColor(baseImg, resultMat, ColorConversionCodes.GRAY2BGR);
+
+            LineSegmentPoint[] lines = Cv2.HoughLinesP(
+                edges,
+                1,
+                Math.PI / 180,
+                50,
+                minLineLength: 20,
+                maxLineGap: 10
+            );
+
+            foreach (var line in lines)
+            {
+                Cv2.Line(resultMat, line.P1, line.P2, new Scalar(0, 0, 255), 2);
+            }
+            return resultMat;
+        }
+    }
+}
+
+```
+
+我想問位甚麼光靠這兩個模組，無法順利地將斷點成功的標記出來呢?她甚至連原本的那一條曲線都找不到。
