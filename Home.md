@@ -212,3 +212,5 @@ return edgeRegion.Clone();  // 或 glueMask.Clone()，看你後續要怎麼用
 把「填黑內孔」的遞迴函式加進去後，Step 5.5 的 shellMask 應該會變成「外框白、內部全部黑」的乾淨機殼 mask，後續 Subtract 才會得到你想要的藍色窄環。
 
 如果執行後 debug 圖還是怪怪的，把 Step 5.5 的 shellMask 存檔給我看（或描述），我可以再幫你微調。加油！
+
+<img width="1538" height="1149" alt="image" src="https://github.com/user-attachments/assets/449d1577-362b-4116-a476-668c50c2eafe" />
