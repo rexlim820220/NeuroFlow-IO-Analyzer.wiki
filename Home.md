@@ -340,3 +340,58 @@ namespace GlueInspection.Core
 - 如果仍問題，提供 debug 圖像或錯誤訊息，我可再調。
 
 這些應該讓它偵測到膠曲線和 gaps！
+
+---
+
+```
+// Program.cs
+
+namespace GlueInspection.Core
+{
+    class Program
+    {
+        static void Main(string[] args)
+        {
+            var processor = new ImageProcessor();
+            var inspector = new GlueInspector();
+
+            string path = args.Length > 0 ? args[0] : "D:/GlueInspectionSystem/GlueInspection.Core/D5K2_1_NG.png";
+            using var rawImg = processor.AlignImage(path);
+            var checkResult = inspector.DetectGaps(rawImg);
+
+            if(!checkResult.IsSuccess)
+            {
+                Console.WriteLine($"偵測到缺陷！數量：{checkResult.DefectPoints.Count}");
+                if (checkResult.ResultImage != null)
+                {
+                    using var showImg = new Mat();
+                    Cv2.Resize(checkResult.ResultImage, showImg, new Size(1024, 768));
+                    Cv2.ImShow("Inspection Result (Red Boxes = Defects)", showImg);
+                    Console.WriteLine("按下任意鍵關閉視窗...");
+                    Cv2.WaitKey(0);
+                    Cv2.DestroyAllWindows();
+                }
+            }
+        }
+    }
+}
+```
+
+```
+// Models.cs
+
+namespace GlueInspection.Core
+{
+    public class InspectionResult : IDisposable
+    {
+        public bool IsSuccess { get; set; }
+        public List<Point> DefectPoints { get; set; } = new();
+        public Mat ResultImage { get; set; }
+        public string Message { get; set; }
+        public void Dispose()
+        {
+            ResultImage?.Dispose();
+        }
+    }
+}
+```
