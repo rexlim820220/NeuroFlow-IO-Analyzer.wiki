@@ -75,133 +75,90 @@ D:.
 
 ---
 
-### 解決程式錯誤："Cannot access a disposed object" (ObjectDisposedException)
-這個錯誤非常常見於 OpenCVSharp (或 EmguCV) 在 C# 中的使用，原因通常是 `Mat` 物件被包在 `using` 塊內，塊結束後物件自動 `Dispose()` 了，但後續程式碼還試圖存取它（例如傳入 Cv2.Canny 的輸入/輸出 Mat）。這會導致 "未定義行為"（undefined behavior），如程式卡住、崩潰，或拋出例外。從你描述，這發生在 `Cv2.Canny(glueBinary, edges, 30, 100);` 這行，很可能是因為 `glueBinary` 或 `edges` 在前面的 `using` 塊已被釋放。
+我不知道你說「填黑內孔：用 hierarchy 遞迴填子輪廓為黑（類似之前代碼）。」的實作要怎麼做耶。以下是我目前根據你的想法得出的ImageProcessor.cs代碼:
 
-#### 錯誤根源分析
-- 在 `GetGlueBinary` 方法中，你用了多個 `using` 塊包 `binary`、`kernel` 等，結束後這些 Mat 就失效。
-- `glueMask` 是方法返回的 Mat，如果在 `DetectGaps` 中 `using (Mat glueBinary = GetGlueBinary(alignedImg))`，呼叫 Canny 時 glueBinary 還活著，但如果內部有嵌套 using 導致依賴的子 Mat 失效，就會出問題。
-- 額外：如果 `alignedImg` 從 `AlignImage` 來，已被部分 Dispose，也會連鎖。
 
-#### 快速修正建議
-1. **擴大 using 範圍**：確保輸入 Mat 在操作期間都活著。把 Canny 放在 glueBinary 的 using 內，但返回時 Clone() 以避免呼叫者拿失效物件。
-2. **明確 Clone Mat**：在返回或傳遞 Mat 時，用 `Clone()` 複製一份獨立版本，避免 Dispose 影響。
-3. **檢查 Empty()**：在每個 Cv2 操作前加 `if (mat.Empty()) return;` 防範。
-4. **測試**：加 `Console.WriteLine("檢查 Mat 是否活著: " + !glueBinary.IsDisposed);` 在 Canny 前。
-
-修正後的 `GlueInspector.cs` 片段（聚焦問題行）：
-```csharp
-public class GlueInspector
+```
+namespace GlueInspection.Core
 {
-    public InspectionResult DetectGaps(Mat alignedImg)
+    public class ImageProcessor
     {
-        var result = new InspectionResult();
-        result.DefectPoints = new List<Point>();
-
-        Mat glueBinary = GetGlueBinary(alignedImg);  // 改成不 using，先拿回來
-        if (glueBinary.Empty() || glueBinary.IsDisposed)  // 新：檢查
+        public Mat AlignImage(string filePath)
         {
-            Console.WriteLine("glueBinary 已失效！");
-            return result;
+            using Mat src = Cv2.ImRead(filePath, ImreadModes.Grayscale);
+            if (src.Empty()) return new Mat();
+
+            using Mat resized = new Mat();
+            double scale = 2000.0 / Math.Max(src.Width, src.Height);
+            Console.WriteLine($"原大小{src.Width} x {src.Height}");
+            Cv2.Resize(src, resized, new Size(src.Width * scale, src.Height * scale));
+            Console.WriteLine($"縮放大小至{src.Width * scale} x {src.Height * scale}");
+            using var blurred = new Mat();
+            Cv2.GaussianBlur(resized, blurred, new Size(5, 5), 0);
+            Visualizer.Show(blurred, "Step 1: Median filter");
+
+            using var binary = new Mat();
+            Cv2.AdaptiveThreshold(blurred, binary, 255, AdaptiveThresholdTypes.GaussianC, ThresholdTypes.Binary, 15, 3);
+            Visualizer.Show(binary, "Step 2: 用 AdaptiveThreshold 處理不均照明");
+
+            using var kernelOpen = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(3, 3));
+            using var cleanBinary = new Mat();
+            Cv2.MorphologyEx(binary, cleanBinary, MorphTypes.Open, kernelOpen);
+            Visualizer.Show(binary, "Step 3: 移除小雜訊：形態學開運算");
+
+            Cv2.FindContours(
+                binary,
+                out Point[][] contours,
+                out HierarchyIndex[] hierarchy,
+                RetrievalModes.Tree,
+                ContourApproximationModes.ApproxSimple
+            );
+            if (contours.Length == 0) return resized.Clone();
+            Visualizer.Show(binary, "Step 4: 找機殼輪廓");
+
+            var largestIdx = 0;
+            double maxArea = 0;
+            for (int i = 0; i < contours.Length; i++)
+            {
+                double area = Cv2.ContourArea(contours[i]);
+                if (area > maxArea) { maxArea = area; largestIdx = i; }
+            }
+
+            var largestContour = contours[largestIdx];
+            Mat shellMask = Mat.Zeros(src.Size(), MatType.CV_8U); Cv2.DrawContours(shellMask, new[] { largestContour }, 0, Scalar.White, -1);
+            Visualizer.Show(binary, "Step 5: 創建機殼 mask");
+
+            var erodeKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(10, 10));  // Size 調膠寬（e.g., 10 pixels）
+            Visualizer.Show(binary, "Step 6: 鎖定內緣區域");
+            using Mat innerMask = new Mat();
+            Cv2.Erode(shellMask, innerMask, erodeKernel);
+            Visualizer.Show(binary, "Step 7: 侵蝕機殼 mask 得內緣帶");
+            // 內緣帶 = 外 - 內
+            using Mat edgeBand = new Mat();
+            Cv2.Subtract(shellMask, innerMask, edgeBand);
+            Visualizer.Show(binary, "Step 8: 膠軌跡位置");
+
+            Mat edgeRegion = new Mat();
+            src.CopyTo(edgeRegion, edgeBand);
+
+            Mat edges = new Mat();
+            Cv2.Canny(edgeRegion, edges, 20, 80);
+
+            var closeKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(1, 5));  // 水平細長，適合線
+            Cv2.MorphologyEx(edges, edges, MorphTypes.Close, closeKernel);
+
+            Cv2.FindContours(edges, out Point[][] glueContours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+            Mat glueMask = Mat.Zeros(src.Size(), MatType.CV_8U); Cv2.DrawContours(glueMask, contours, -1, Scalar.White, -1);
+            Visualizer.Show(binary, "Step 9: 最終結果");
+            Cv2.ImWrite("debug_glue_track.png", glueMask);
+
+            return shellMask.Clone();
         }
-
-        using (Mat edges = new Mat())  // 只包輸出
-        {
-            Console.WriteLine("檢查 glueBinary 是否活著: " + !glueBinary.IsDisposed);  // debug
-            Cv2.Canny(glueBinary, edges, 30, 100);  // 現在安全
-
-            // ... 後續邏輯如 ConnectedComponents ...
-
-            // 視覺化 ...
-        }
-
-        glueBinary.Dispose();  // 手動釋放
-        return result;
-    }
-
-    private Mat GetGlueBinary(Mat alignedImg)
-    {
-        Mat binary = new Mat();  // 改成不 using，返回時 Clone
-        Cv2.AdaptiveThreshold(alignedImg, binary, 255, AdaptiveThresholdTypes.GaussianC, ThresholdTypes.BinaryInv, 21, 5);
-
-        using var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(3, 3));
-        Cv2.MorphologyEx(binary, binary, MorphTypes.Open, kernel);
-        Cv2.MorphologyEx(binary, binary, MorphTypes.Close, kernel);
-
-        // ... 後續內緣定位、FindContours、glueMask 邏輯 ...
-
-        Mat glueMask = new Mat(alignedImg.Size(), MatType.CV_8U, Scalar.Black);
-        // ... 填 contours ...
-
-        binary.Dispose();  // 手動釋放內部 Mat
-        return glueMask.Clone();  // 關鍵：返回獨立 Clone，確保呼叫者拿到的不會失效
     }
 }
 ```
 
-- **為什麼這樣改？**：不急著 using 輸入 Mat，讓它活到操作結束。返回 Clone() 確保安全傳遞。
-- **整體優化**：在整個類別用 `try-finally` 包 Dispose，或統一在方法末尾 Dispose 所有 Mat。測試後，錯誤應消失，執行時間也會快（因為避免未定義行為）。
-- 如果仍出錯，提供完整 stack trace，我能更精準 debug。
+我在每一個步驟中都把中間的影像處理結果輸出出來，因為沒有實作填黑內孔，所以直到Step 6: 鎖定內緣區域，它的結果還是有很多落在我們ROI外面的區域，如圖所示
 
-### 如何用傳統電腦視覺演算法鎖定機殼內緣點膠線區域（無人工標注）
-你的 5K 黑白圖檔（從描述看，是機殼頂視圖，內有矩形邊框、螺絲孔等，點膠軌跡是內緣的細長環形線，通常在灰階中呈現為較暗的連續或斷續線條）。傳統 CV（純 OpenCV，無 ML）可以透過以下步驟「鎖定」這區域：先隔離機殼整體，再找內緣，最後強調線狀結構。假設膠軌跡的視覺特徵是：細長（寬度小、長度大）、環形（封閉或近封閉）、位於機殼邊緣內側、灰階對比相對機殼稍暗/亮。
+<img width="767" height="574" alt="{A128A968-0CFE-4922-8F53-6F7255D1D25C}" src="https://github.com/user-attachments/assets/11c5ad17-b32f-45f0-a3fe-7b4f12b17d8d" />
 
-#### 步驟式方法（可直接實作到你的 ImageProcessor 或 GlueInspector）
-1. **預處理與機殼隔離（全局定位）**：
-   - 載入灰階圖：`Mat src = Cv2.ImRead(path, ImreadModes.Grayscale);`
-   - 濾雜：`Cv2.GaussianBlur(src, src, new Size(5,5), 0);`（消除感測器噪音，避免假邊緣）。
-   - 二值化：用 AdaptiveThreshold 處理不均照明（比 Otsu 好）：
-     ```csharp
-     Mat binary = new Mat();
-     Cv2.AdaptiveThreshold(src, binary, 255, AdaptiveThresholdTypes.GaussianC, ThresholdTypes.Binary, 15, 3);  // blockSize=15 適合大圖，C=3 調對比
-     ```
-   - 移除小雜訊：形態學開運算：
-     ```csharp
-     var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(3,3));
-     Cv2.MorphologyEx(binary, binary, MorphTypes.Open, kernel);
-     ```
-   - 找機殼輪廓：`Cv2.FindContours(binary, out contours, out hierarchy, RetrievalModes.Tree, ChainApproxMethod.ChainApproxSimple);`
-     - 取最大輪廓作為機殼外緣（`largestContour = contours.OrderByDescending(c => Cv2.ContourArea(c)).First();`）。
-     - 創建機殼 mask：`Mat shellMask = Mat.Zeros(src.Size(), MatType.CV_8U); Cv2.DrawContours(shellMask, new[] { largestContour }, 0, Scalar.White, -1);`
-     - 填黑內孔：用 hierarchy 遞迴填子輪廓為黑（類似之前代碼）。
-
-2. **鎖定內緣區域（縮小範圍到內緣）**：
-   - 侵蝕機殼 mask 得內緣帶：這會產生一個環形區域，只涵蓋內緣（膠軌跡位置）。
-     ```csharp
-     var erodeKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(10,10));  // Size 調膠寬（e.g., 10 pixels）
-     Mat innerMask = new Mat();
-     Cv2.Erode(shellMask, innerMask, erodeKernel);
-     // 內緣帶 = 外 - 內
-     Mat edgeBand = new Mat();
-     Cv2.Subtract(shellMask, innerMask, edgeBand);
-     ```
-   - 應用到原圖：`Mat edgeRegion = new Mat(); src.CopyTo(edgeRegion, edgeBand);`（只留內緣像素，其餘黑）。
-
-3. **強調與偵測點膠軌跡（線狀結構提取）**：
-   - 邊緣檢測：用 Canny 抓細線（低閾值以捕捉弱邊緣）：
-     ```csharp
-     Mat edges = new Mat();
-     Cv2.Canny(edgeRegion, edges, 20, 80);  // 低閾 20 抓細膠線，高 80 濾強噪音
-     ```
-   - 形態學強化：閉運算黏合小斷點（但別太大，避免閉真 gaps）：
-     ```csharp
-     var closeKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(1,5));  // 水平細長，適合線
-     Cv2.MorphologyEx(edges, edges, MorphTypes.Close, closeKernel);
-     ```
-   - 找線狀輪廓：`Cv2.FindContours(edges, out glueContours, out _, RetrievalModes.External, ChainApproxMethod.ChainApproxSimple);`
-     - 篩選膠軌跡：迭代 glueContours，選細長環：
-       - 條件：弧長（`Cv2.ArcLength(contour, true) > 1000`）大（長線）。
-       - 面積/弧長 < 10（細寬度）。
-       - 近似多邊形邊數 > 4（非直線，是環或曲線）。
-     - 合併合格輪廓成最終膠 mask：`Mat glueMask = Mat.Zeros(src.Size(), MatType.CV_8U); Cv2.DrawContours(glueMask, qualifiedContours, -1, Scalar.White, -1);`
-
-4. **驗證與後續（缺陷偵測）**：
-   - 用 glueMask 作為輸入，跑 gaps/overflows（如 ConnectedComponents 找斷塊，DistanceTransform 測寬度）。
-   - debug：`Cv2.ImWrite("debug_glue_track.png", glueMask);` 檢查是否鎖定正確環。
-
-#### 為什麼這方法有效？
-- **傳統 CV 優勢**：不需訓練，基於形狀/位置假設（膠在內緣、線狀）。魯棒對照明變異（Adaptive + Morphology）。
-- **潛在挑戰與調校**：如果膠對比低，試 Sobel（`Cv2.Sobel(edgeRegion, sobel, MatType.CV_16S, 1, 0); Cv2.ConvertScaleAbs(sobel, sobel);`）強調水平邊緣。閾值依你的 5K 樣本調（用多張 NG/PASS 測試）。
-- **效能**：在 5K 圖上會慢，先 resize 到 2K 處理（如之前建議），scale 回座標。
-
-如果鎖定失敗，提供 debug_glue_track.png，我能再優化！
