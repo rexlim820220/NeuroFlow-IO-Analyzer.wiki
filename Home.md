@@ -160,5 +160,4 @@ namespace GlueInspection.Core
 
 我在每一個步驟中都把中間的影像處理結果輸出出來，因為沒有實作填黑內孔，所以直到Step 6: 鎖定內緣區域，它的結果還是有很多落在我們ROI外面的區域，如圖所示
 
-<img width="767" height="574" alt="{A128A968-0CFE-4922-8F53-6F7255D1D25C}" src="https://github.com/user-attachments/assets/11c5ad17-b32f-45f0-a3fe-7b4f12b17d8d" />
-
+<img width="1533" height="1147" alt="image" src="https://github.com/user-attachments/assets/a787297a-2375-40c5-97dd-68bd502f5cb9" />
