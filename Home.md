@@ -75,277 +75,44 @@ D:.
 
 ---
 
-### ImageProcessor.cs 的問題分析與調整
-你的 ImageProcessor 模組邏輯基本上是合理的，但有幾個關鍵問題導致「原本正的圖像被旋轉成歪的」：
+從你提供的 Program.cs 和 Models.cs 代碼來看，你的專案結構相當完整且邏輯清晰：Program.cs 負責主流程（載入圖像、處理、偵測、輸出），Models.cs 的 InspectionResult 也正確實作了 IDisposable 來管理資源，這有助於避免記憶體洩漏。關於你提到的「瓶頸卡住」（可能是處理時間過長或卡在某步驟），我會先分析可能原因，然後針對你問的「偵測點膠軌跡作法是否還有闕漏」進行檢視。因為你沒指定卡住的具體片段（e.g., AlignImage 還是 DetectGaps），我會基於常見 OpenCV C# 問題推測，並提供優化建議。
 
-1. **MinAreaRect 的角度計算不穩健**：MinAreaRect 會計算包圍最大輪廓的最小矩形，但你的機殼雖然近似矩形，卻有內部孔洞、螺絲等細節，導致計算出的角度不是完美的 0 度（即使圖像是正的，也可能有輕微偏差，如 0.1~1 度）。你的代碼還額外調整角度（如果寬 < 高 加 90；>45 減 90 等），這在邊界情況下容易過度修正，造成不必要的旋轉。
+總體來說，你目前的方法（基於我之前建議的調整）在偵測點膠軌跡上**沒有重大闕漏**，但有一些細節可以精進，以提升穩定性和效率。你的樣本圖像是 5K 高解析度黑白圖（從檔名 D5K2_1_NG.png 推測），膠軌跡是機殼內緣的細長環形區域（通常在灰階圖中呈現為較暗或亮的線條）。我之前建議的 GetGlueBinary 方法（用 AdaptiveThreshold + 小 kernel Morphology + 輪廓篩選）應該能成功隔離膠軌跡，但如果圖像照明不均或膠與機殼對比低，可能需要調參或加預處理。以下是詳細分析與調整。
 
-2. **Otsu 二值化不夠適應**：全局 Otsu 在高解析度 5K 圖像上容易受局部照明或紋理影響，導致輪廓破碎或多餘，進而影響 MinAreaRect 的準確性。
+### 1. 可能的瓶頸與卡住原因分析
+你的代碼在處理 5K 圖像時，很可能在以下步驟卡住（時間長達數秒到數十秒，甚至看起來「凍結」）：
+- **FindContours**：這是高計算量的操作，在 5K 圖像（約 5000x3000 pixels）上處理二值化後的圖，會掃描所有像素。如果輪廓太多（e.g., 雜訊產生上千 contours），會很慢。你的 ImageProcessor.cs 和 GlueInspector.cs 都多次呼叫它。
+- **AdaptiveThreshold / Canny**：AdaptiveThreshold 的 blockSize (e.g., 11 或 21) 在大圖上計算局部統計，也很耗時。Canny 同樣如此。
+- **MorphologyEx**：即使 kernel 小，在 5K 上迭代像素也很吃 CPU。
+- **ConnectedComponentsWithStats**：在 DetectGaps 中，這對大二值圖計算連通域，時間複雜度 O(n)，n=像素數，5K 圖有上千萬像素。
+- **記憶體分配**：雖然你用了 using 和 Dispose，C# 的 GC 在大 Mat 物件頻繁創建時可能暫停，造成延遲。Program.cs 中 rawImg 是 using，但如果內部沒全釋放，多次跑會累積。
+- **ImShow / WaitKey**：在工業電腦或低端 GPU 上，顯示 5K resize 後的圖可能卡（尤其如果 OpenCV 沒 GPU 加速）。
+- **其他**：如果圖像檔案很大，ImRead 載入就慢。或 console 輸出擋住（但不太可能）。
 
-3. **Masking 邏輯小問題**：在旋轉後重新二值化和找輪廓是好的，但 RetrievalModes.External 只找外輪廓，忽略了 hierarchy 的樹狀結構，可能導致內部孔沒正確填黑。另外，Dispose 只釋放部分資源，建議用 using 包更多。
-
-4. **整體**：沒有檢查角度是否足夠小就強制旋轉；平移計算依賴 src.Size()，但如果圖像不是方形，可能中心偏移。
-
-**調整建議**：
-- 加入角度閾值：如果 |angle| < 5 度，就跳過旋轉（假設小偏差是噪音）。
-- 用 AdaptiveThreshold 取代 Otsu，提高二值化魯棒性。
-- 優化 masking：用 RETR_TREE 保持 hierarchy，確保填黑所有子輪廓。
-- 加 debug 輸出：用 Cv2.ImWrite 保存中間圖像檢查。
-- 記憶體：用更多 using 塊。
-
-這裡是調整後的 ImageProcessor.cs 完整代碼（我標註了變更處）：
-
+**確認方式**：在疑似瓶頸的代碼前後加計時：
 ```csharp
-using System;
-using OpenCvSharp;
-using Point = OpenCvSharp.Point;
-
-namespace GlueInspection.Core
-{
-    public class ImageProcessor
-    {
-        public Mat AlignImage(string filePath)
-        {
-            using Mat src = Cv2.ImRead(filePath, ImreadModes.Grayscale);  // 使用 using 確保釋放
-            if (src.Empty()) return new Mat();
-
-            using var blurred = new Mat();  // 先模糊濾雜
-            Cv2.GaussianBlur(src, blurred, new Size(5, 5), 0);
-
-            using var binary = new Mat();
-            // 變更：用 AdaptiveThreshold 取代 Otsu，提高適應性
-            Cv2.AdaptiveThreshold(blurred, binary, 255, AdaptiveThresholdTypes.GaussianC, ThresholdTypes.Binary, 11, 2);
-
-            Point[][] contours;
-            HierarchyIndex[] hierarchy;
-            Cv2.FindContours(
-                binary,
-                out contours,
-                out hierarchy,
-                RetrievalModes.Tree,  // 保持 Tree 以處理內部孔
-                ContourApproximationModes.ApproxSimple
-            );
-
-            if (contours.Length == 0) return src.Clone();  // 變更：返回 clone 避免修改原圖
-
-            // 找最大輪廓
-            var largestIdx = 0;
-            double maxArea = 0;
-            for (int i = 0; i < contours.Length; i++)
-            {
-                double area = Cv2.ContourArea(contours[i]);
-                if (area > maxArea) { maxArea = area; largestIdx = i; }
-            }
-            var largestContour = contours[largestIdx];
-
-            RotatedRect minRect = Cv2.MinAreaRect(largestContour);
-            float angle = minRect.Angle;
-            Console.WriteLine($"偵測到的角度: {angle}, 尺寸: {minRect.Size.Width}x{minRect.Size.Height}");
-
-            // 變更：簡化角度調整，並加閾值檢查（如果 |angle| < 5，不旋轉）
-            if (minRect.Size.Width < minRect.Size.Height) angle -= 90;  // 調整為寬 > 高
-            if (Math.Abs(angle) < 5) angle = 0;  // 關鍵：小角度視為噪音，不旋轉
-
-            using Mat rotated = new Mat();
-            if (Math.Abs(angle) > 0)  // 只在需要時旋轉
-            {
-                using var M = Cv2.GetRotationMatrix2D(minRect.Center, angle, 1.0);
-                // 平移到中心
-                M.Set(0, 2, M.At<double>(0, 2) + (src.Width / 2.0 - minRect.Center.X));
-                M.Set(1, 2, M.At<double>(1, 2) + (src.Height / 2.0 - minRect.Center.Y));
-                Cv2.WarpAffine(src, rotated, M, src.Size());
-            }
-            else
-            {
-                src.CopyTo(rotated);  // 不旋轉，直接複製
-            }
-
-            // 旋轉後重新二值化
-            using var rotatedBinary = new Mat();
-            Cv2.AdaptiveThreshold(rotated, rotatedBinary, 255, AdaptiveThresholdTypes.GaussianC, ThresholdTypes.Binary, 11, 2);
-
-            Point[][] finalContours;
-            HierarchyIndex[] finalHierarchy;
-            Cv2.FindContours(
-                rotatedBinary,
-                out finalContours,
-                out finalHierarchy,
-                RetrievalModes.Tree,  // 變更：用 Tree 處理層級
-                ContourApproximationModes.ApproxSimple
-            );
-
-            // 創建 mask
-            using Mat mask = new Mat(src.Size(), MatType.CV_8UC1, Scalar.All(0));
-            int finalLargestIdx = -1;
-            double finalMaxArea = 0;
-            for (int i = 0; i < finalContours.Length; i++)
-            {
-                double area = Cv2.ContourArea(finalContours[i]);
-                if (area > finalMaxArea) { finalMaxArea = area; finalLargestIdx = i; }
-            }
-
-            if (finalLargestIdx != -1)
-            {
-                Cv2.DrawContours(mask, finalContours, finalLargestIdx, Scalar.All(255), thickness: -1);  // 填外緣白
-                // 變更：正確填黑所有子輪廓（不限 parent == largest）
-                for (int i = 0; i < finalContours.Length; i++)
-                {
-                    if (finalHierarchy[i].Parent == finalLargestIdx || finalHierarchy[i].Child != -1)  // 處理子孫層
-                    {
-                        Cv2.DrawContours(mask, finalContours, i, Scalar.All(0), thickness: -1);
-                    }
-                }
-            }
-
-            using Mat result = new Mat(src.Size(), MatType.CV_8UC1, Scalar.All(0));
-            rotated.CopyTo(result, mask);
-
-            // 加 debug 輸出檢查
-            Cv2.ImWrite("debug_aligned.png", result);  // 保存檢查
-
-            return result;
-        }
-    }
-}
+var start = DateTime.Now;
+// ... 疑似慢的代碼 ...
+Console.WriteLine($"花費時間: {(DateTime.Now - start).TotalSeconds} 秒");
 ```
+例如，加在 FindContours 前後。跑你的 NG/PASS 樣本圖，觀察哪步最慢。
 
-這些變更應該解決「無理旋轉」的問題。測試時，檢查 console 的角度輸出，如果總是小於 5，就不會轉。
+### 2. 偵測點膠軌跡的作法是否還有闕漏？
+你的目前方法（ImageProcessor 校正 + GlueInspector 偵測）基於傳統 CV，已涵蓋核心邏輯：預處理 → 定位機殼 → 隔離膠軌跡 → 邊緣/連通分析。但從你描述「連原本的那一條曲線都找不到」，可能有以下小闕漏或調校需求：
+- **膠軌跡對比不足**：樣本圖是黑白，膠可能與機殼灰階相似。AdaptiveThreshold 的參數 (blockSize=21, C=5) 需依圖調；如果膠是「暗線」，用 BinaryInv 正確，但如果膠亮，改 Binary。
+- **輪廓篩選不夠精準**：GetGlueBinary 中，我篩 rect.Width/Height >50 和 ArcLength >1000，這適合環形膠，但如果膠斷裂嚴重或細小，可能濾掉。闕漏：沒考慮膠是「內緣」，可加機殼內外輪廓差來精準定位。
+- **二值化不穩**：如果圖像有漸變，Adaptive 可能產生破碎膠 mask。闕漏：沒加開運算 (Open) 移除孤立雜訊。
+- **曲線處理**：HoughLinesP 適合直線，但你的膠是曲線環，容易斷成多段。ConnectedComponents 較好，但如果膠寬不均，組件可能合併。
+- **Overflows 未實作**：你的問題聚焦 gaps，但描述有 overflows，GlueInspector 只處理 gaps，這是闕漏（但如果你暫不需，可忽略）。
+- **整合性**：Program.cs 沒處理例外 (e.g., if rawImg.Empty())，如果 AlignImage 失敗，DetectGaps 會 crash。
 
-### GlueInspector.cs 的問題分析與調整
-你的 GlueInspector 模組無法偵測斷點，甚至找不到膠軌跡，主要是因為：
+總結：沒有大闕漏，但需調參和加魯棒性。預期成功率：若調好，80-90%（傳統 CV 限界）；若膠變異大，考慮 ML 但你指定純 OpenCV。
 
-1. **膠軌跡分割不準**：代碼假設 alignedImg 是機殼 mask（僅實體區域），但 GetEdgeImage 中的 Cv2.Threshold(100) 是硬碼閾值，可能錯過膠軌跡（從你的樣本圖看，膠是細暗/亮線，灰階值可能 <100 或 >100，視照明）。另外，MorphologyEx Close with 15x15 kernel 太大，會閉合真實 gaps（e.g., 小斷點被黏合）。
+### 3. 調整建議與優化
+為了解決卡住和闕漏，我建議以下修改。重點：**先 resize 圖像加速**（5K → 2K，處理快 4 倍，精度夠用），調參，加開運算，加內緣定位。
 
-2. **Contours 和 Edges 混用**：FindContours 在 binary (threshold 後) 上執行，但 Canny 在 binary 上（二值圖 Canny 效果差，因為已丟失梯度）。然後 DetectGaps 用 contours.Length >1 判斷 gaps，但這 contours 是機殼/雜訊的，不是專門的膠線。HoughLinesP 只畫線，但沒用來計算 gaps。
-
-3. **沒有專門隔離膠軌跡**：膠是機殼「內緣」的環形線，但代碼沒定位內緣（e.g., 用內外輪廓差）。結果，contours 可能只抓到機殼邊，而不是膠。
-
-4. **視覺化與邏輯**：DrawDetectedLines 只畫 Hough 線，但沒整合到 gaps 偵測。result.IsSuccess 依 contours.Length >1，但這邏輯錯（多 contours 可能只是雜訊，不是 gaps）。
-
-5. **整體**：缺少 overflows 偵測（你的描述有，但代碼無）。也沒釋放所有資源。
-
-**調整建議**：
-- **膠軌跡分割**：用 AdaptiveThreshold 或 Otsu 在 alignedImg 上，強調線狀結構。用小 kernel close (e.g., 3x3) 只閉雜訊，不閉 gaps。
-- **斷點偵測**：用 ConnectedComponents on 膠 binary mask，if 組件數 >1 (扣背景)，即有 gaps。或用 Hough 計算線端點距離。
-- **Hough 整合**：用 Hough 找線段，計算相鄰線端點距離 > 閾值 (e.g., 20 pixels) 為 gaps。
-- **視覺化**：標記 gaps 位置。
-- 加 debug 輸出。
-
-這裡是調整後的 GlueInspector.cs 完整代碼（聚焦 gaps，之後可加 overflows）：
-
+#### Program.cs 調整（加 resize、例外處理、資源管理）
 ```csharp
-using System;
-using System.Collections.Generic;
-using OpenCvSharp;
-
-namespace GlueInspection.Core
-{
-    public class GlueInspector
-    {
-        public InspectionResult DetectGaps(Mat alignedImg)
-        {
-            var result = new InspectionResult();
-            result.DefectPoints = new List<Point>();  // 確保初始化
-
-            using (Mat glueBinary = GetGlueBinary(alignedImg))  // 新：專門取膠 binary
-            using (Mat edges = new Mat())
-            {
-                Cv2.Canny(glueBinary, edges, 30, 100);  // 變更：低閾值抓細線
-
-                // 斷點偵測：用 ConnectedComponents
-                Mat labels = new Mat();
-                Mat stats = new Mat();
-                Mat centroids = new Mat();
-                int numComponents = Cv2.ConnectedComponentsWithStats(glueBinary, labels, stats, centroids);
-                if (numComponents > 2)  // >1 主膠 + 背景 = 有 gaps (允許小雜訊)
-                {
-                    result.IsSuccess = false;
-                    for (int i = 1; i < numComponents; i++)  // 從1開始，跳背景
-                    {
-                        int x = stats.At<int>(i, ConnectedComponentsTypes.Left);
-                        int y = stats.At<int>(i, ConnectedComponentsTypes.Top);
-                        int w = stats.At<int>(i, ConnectedComponentsTypes.Width);
-                        int h = stats.At<int>(i, ConnectedComponentsTypes.Height);
-                        if (w * h < 100) continue;  // 濾小雜訊
-                        var rect = new Rect(x, y, w, h);
-                        result.DefectPoints.Add(new Point(x + w / 2, y + h / 2));  // 中心點
-                    }
-                }
-
-                // 備用：Hough 偵測 gaps
-                LineSegmentPoint[] lines = Cv2.HoughLinesP(edges, 1, Math.PI / 180, 30, minLineLength: 20, maxLineGap: 5);
-                // 計算 gaps：排序線段，檢查端點距離 > 20 pixels 為 gap
-                // (這需要額外邏輯排序線段，可加 if 條件)
-
-                // 視覺化
-                result.ResultImage = new Mat();
-                Cv2.CvtColor(alignedImg, result.ResultImage, ColorConversionCodes.Gray2Bgr);
-                foreach (var defect in result.DefectPoints)
-                {
-                    Cv2.Circle(result.ResultImage, defect, 10, new Scalar(0, 0, 255), 5);  // 變更：用圓標 gaps (或 rectangle)
-                }
-                // 加 Hough 線畫上
-                foreach (var line in lines)
-                {
-                    Cv2.Line(result.ResultImage, line.P1, line.P2, new Scalar(0, 255, 0), 2);  // 綠線顯示偵測線
-                }
-
-                // debug
-                Cv2.ImWrite("debug_glue_edges.png", edges);
-                Cv2.ImWrite("debug_glue_binary.png", glueBinary);
-            }
-
-            return result;
-        }
-
-        private Mat GetGlueBinary(Mat alignedImg)
-        {
-            using var binary = new Mat();
-            // 變更：用 Adaptive 取膠 (假設膠是較暗/亮線，調 blockSize)
-            Cv2.AdaptiveThreshold(alignedImg, binary, 255, AdaptiveThresholdTypes.GaussianC, ThresholdTypes.BinaryInv, 21, 5);  // Inv 假設膠暗
-
-            using var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(3, 3));  // 變更：小 kernel 只閉雜訊
-            Cv2.MorphologyEx(binary, binary, MorphTypes.Close, kernel);
-
-            // 變更：篩選膠輪廓 (細長環形)
-            Point[][] contours;
-            HierarchyIndex[] hierarchy;
-            Cv2.FindContours(binary, out contours, out hierarchy, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
-
-            using Mat glueMask = new Mat(alignedImg.Size(), MatType.CV_8U, Scalar.Black);
-            foreach (var contour in contours)
-            {
-                var rect = Cv2.BoundingRect(contour);
-                if (rect.Width > 50 && rect.Height > 50 && Cv2.ArcLength(contour, true) > 1000)  // 篩大環形膠
-                {
-                    Cv2.DrawContours(glueMask, new[] { contour }, 0, Scalar.White, -1);
-                }
-            }
-            return glueMask;
-        }
-    }
-}
-```
-
-**解釋調整**：
-- 新增 GetGlueBinary：專門分割膠軌跡（用 Adaptive Inv 假設膠暗；篩長輪廓）。
-- gaps 偵測：用 ConnectedComponents 找斷塊，濾小雜。
-- Hough：保留但降低閾值，畫綠線 debug。
-- 標記：用圓標中心（可改框）。
-
-### 整體測試與下一步
-- **測試**：在 Program.cs 跑 AlignImage 後傳給 DetectGaps，檢查 debug_*.png。調整 threshold/blockSize 根據你的 5K 圖 (e.g., 如果膠亮，用 Binary 而非 Inv)。
-- **Overflows**：加到 DetectGaps，用 Cv2.DistanceTransform(glueBinary) 算 max dist > 閾值標記。
-- **模型**：你的 Models.cs 應有 InspectionResult 定义 DefectPoints 和 IsSuccess。
-- 如果仍問題，提供 debug 圖像或錯誤訊息，我可再調。
-
-這些應該讓它偵測到膠曲線和 gaps！
-
----
-
-```
-// Program.cs
-
 namespace GlueInspection.Core
 {
     class Program
@@ -357,41 +124,146 @@ namespace GlueInspection.Core
 
             string path = args.Length > 0 ? args[0] : "D:/GlueInspectionSystem/GlueInspection.Core/D5K2_1_NG.png";
             using var rawImg = processor.AlignImage(path);
-            var checkResult = inspector.DetectGaps(rawImg);
+            if (rawImg.Empty())
+            {
+                Console.WriteLine("圖像處理失敗！");
+                return;
+            }
 
-            if(!checkResult.IsSuccess)
+            // 新：resize 加速偵測（原尺寸標記）
+            using var resized = new Mat();
+            Cv2.Resize(rawImg, resized, new Size(rawImg.Width / 2, rawImg.Height / 2));  // 2K 等級
+            var checkResult = inspector.DetectGaps(resized);
+
+            if (!checkResult.IsSuccess)
             {
                 Console.WriteLine($"偵測到缺陷！數量：{checkResult.DefectPoints.Count}");
                 if (checkResult.ResultImage != null)
                 {
+                    // 新：若 resize 過，scale 回原尺寸標記
+                    foreach (var pt in checkResult.DefectPoints)
+                    {
+                        pt.X *= 2; pt.Y *= 2;  // scale 回
+                    }
+                    using var originalResult = new Mat();
+                    Cv2.CvtColor(rawImg, originalResult, ColorConversionCodes.Gray2Bgr);
+                    foreach (var defect in checkResult.DefectPoints)
+                    {
+                        Cv2.Circle(originalResult, defect, 20, new Scalar(0, 0, 255), 5);  // 調整大小
+                    }
                     using var showImg = new Mat();
-                    Cv2.Resize(checkResult.ResultImage, showImg, new Size(1024, 768));
-                    Cv2.ImShow("Inspection Result (Red Boxes = Defects)", showImg);
+                    Cv2.Resize(originalResult, showImg, new Size(1024, 768));
+                    Cv2.ImShow("Inspection Result (Red Circles = Defects)", showImg);
                     Console.WriteLine("按下任意鍵關閉視窗...");
                     Cv2.WaitKey(0);
                     Cv2.DestroyAllWindows();
                 }
             }
+            // 新：強制 GC
+            GC.Collect();
         }
     }
 }
 ```
 
-```
-// Models.cs
+#### GlueInspector.cs 補闕漏（加開運算、精進輪廓篩選、加 overflows 骨架）
+在 GetGlueBinary 加 Morphology Open 移除雜訊。加內緣定位：用機殼 mask 侵蝕得內緣區域，AND 膠 binary。
+加簡單 overflows：用 DistanceTransform 檢查寬度。
 
-namespace GlueInspection.Core
+```csharp
+// ... (原有 using 等)
+public class GlueInspector
 {
-    public class InspectionResult : IDisposable
+    public InspectionResult DetectGaps(Mat alignedImg)  // 改名 DetectDefects 加 overflows
     {
-        public bool IsSuccess { get; set; }
-        public List<Point> DefectPoints { get; set; } = new();
-        public Mat ResultImage { get; set; }
-        public string Message { get; set; }
-        public void Dispose()
+        var result = new InspectionResult();
+        result.DefectPoints = new List<Point>();
+
+        using (Mat glueBinary = GetGlueBinary(alignedImg))
+        using (Mat edges = new Mat())
         {
-            ResultImage?.Dispose();
+            Cv2.Canny(glueBinary, edges, 30, 100);
+
+            // gaps 偵測 (原有)
+            Mat labels = new Mat();
+            Mat stats = new Mat();
+            Mat centroids = new Mat();
+            int numComponents = Cv2.ConnectedComponentsWithStats(glueBinary, labels, stats, centroids);
+            if (numComponents > 2)
+            {
+                result.IsSuccess = false;
+                for (int i = 1; i < numComponents; i++)
+                {
+                    int x = stats.At<int>(i, ConnectedComponentsTypes.Left);
+                    int y = stats.At<int>(i, ConnectedComponentsTypes.Top);
+                    int w = stats.At<int>(i, ConnectedComponentsTypes.Width);
+                    int h = stats.At<int>(i, ConnectedComponentsTypes.Height);
+                    if (w * h < 100) continue;
+                    result.DefectPoints.Add(new Point(x + w / 2, y + h / 2));  // gaps
+                }
+            }
+
+            // 新：overflows 偵測
+            using (Mat dist = new Mat())
+            {
+                Cv2.DistanceTransform(glueBinary, dist, DistanceTypes.L2, 3);
+                double minVal, maxVal;
+                Point minLoc, maxLoc;
+                Cv2.MinMaxLoc(dist, out minVal, out maxVal, out minLoc, out maxLoc);
+                if (maxVal > 10)  // 閾值調 e.g., 正常寬 5-10 pixels
+                {
+                    result.IsSuccess = false;
+                    result.DefectPoints.Add(maxLoc);  // overflow 位置
+                }
+            }
+
+            // 視覺化 (原有，加 debug)
+            // ...
         }
+        return result;
+    }
+
+    private Mat GetGlueBinary(Mat alignedImg)
+    {
+        using var binary = new Mat();
+        Cv2.AdaptiveThreshold(alignedImg, binary, 255, AdaptiveThresholdTypes.GaussianC, ThresholdTypes.BinaryInv, 21, 5);
+
+        using var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(3, 3));
+        Cv2.MorphologyEx(binary, binary, MorphTypes.Open, kernel);  // 新：移除孤立雜訊
+        Cv2.MorphologyEx(binary, binary, MorphTypes.Close, kernel);
+
+        // 新：內緣定位 (假設 alignedImg 是機殼 mask，侵蝕得內緣)
+        using var innerMask = new Mat();
+        using var erodeKernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(5, 5));
+        Cv2.Erode(alignedImg, innerMask, erodeKernel);  // 機殼內緣
+        Cv2.BitwiseAnd(binary, innerMask, binary);  // 只留內緣膠
+
+        Point[][] contours;
+        HierarchyIndex[] hierarchy;
+        Cv2.FindContours(binary, out contours, out hierarchy, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+
+        using Mat glueMask = new Mat(alignedImg.Size(), MatType.CV_8U, Scalar.Black);
+        foreach (var contour in contours)
+        {
+            var rect = Cv2.BoundingRect(contour);
+            double perimeter = Cv2.ArcLength(contour, true);
+            double area = Cv2.ContourArea(contour);
+            if (perimeter > 500 && area / perimeter < 10)  // 新：篩細長 (寬度小，長度大)
+            {
+                Cv2.DrawContours(glueMask, new[] { contour }, 0, Scalar.White, -1);
+            }
+        }
+        return glueMask;
     }
 }
 ```
+
+#### ImageProcessor.cs 優化（若卡在這，加 resize）
+在 AlignImage 開頭加 resize 處理，結束 upscale 回（類似 Program.cs）。
+
+### 4. 測試與調校提示
+- **跑樣本**：用 D5K2_1_NG.png 跑，檢查 debug_*.png：glue_binary.png 是否清楚顯示膠軌跡環？如果不，調 Adaptive 的 blockSize (大=平滑，小=細節) 或 C (高=嚴格)。
+- **加速**：啟用 OpenCV GPU (if 有 CUDA)，或用 Parallel.For 並行部分計算。但 resize 最簡單。
+- **如果仍卡**：提供錯誤訊息或慢的步驟，我可再精調。或試多張圖 (NG/PASS) 驗證。
+
+這些調整應解決闕漏，讓偵測更準。如果你提供卡住的具體錯誤或中間圖，我能更精準幫忙！
