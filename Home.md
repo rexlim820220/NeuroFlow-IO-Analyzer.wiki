@@ -241,3 +241,5 @@ public Mat AlignImage(string filePath)
 - 時間大幅縮短：開運算 + 濾小輪廓後，contours 應從數萬降到數十。
 
 執行後如果 Step 8 的環帶還是太寬/有雜訊，或時間仍長，告訴我新的 debug 圖樣子或 contours.Length 數量，我再幫你微調 kernel 大小或加額外濾波。
+
+
