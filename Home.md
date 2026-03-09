@@ -242,5 +242,4 @@ public Mat AlignImage(string filePath)
 
 執行後如果 Step 8 的環帶還是太寬/有雜訊，或時間仍長，告訴我新的 debug 圖樣子或 contours.Length 數量，我再幫你微調 kernel 大小或加額外濾波。
 
-
-<img width="2000" height="1730" alt="debug_8  Ring Binary" src="https://github.com/user-attachments/assets/266fb570-a174-45ca-b2df-11ac1ee05492" />
+<img width="2000" height="1730" alt="image" src="https://github.com/user-attachments/assets/05b34598-20ee-4ced-b9fc-61bb245b2e5f" />
