@@ -246,4 +246,8 @@ public Mat AlignImage(string filePath)
 
 ## 20260311
 
-改用Convex Hull（以下簡稱hull），而非矩形去包覆中間的黑色面積。現階段在做環形ROI的優化，因為我們希望用hull分別膨脹和侵蝕後，得到外圈和內圈，再用外圈夾內圈去定義中間的區域為ROI。
+改用Convex Hull（以下簡稱hull），而非矩形去包覆中間的黑色面積。現階段在做環形ROI的優化，因為我們希望用hull分別膨脹和侵蝕後，得到外圈和內圈，再用外圈夾內圈去定義中間的區域為ROI（用綠色的線框起來的部份）。
+
+<img width="2000" height="1730" alt="debug_11 Final" src="https://github.com/user-attachments/assets/938e6732-1a5f-476b-a034-25b78c0c4466" />
+
+可以看到結果跟之前對比，定位到的ROI有更接近我們在70模組上定義的貼膠線軌跡。
